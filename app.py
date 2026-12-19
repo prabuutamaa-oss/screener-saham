@@ -1,4 +1,5 @@
 import glob
+import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -224,7 +225,61 @@ def load_satu(kode, periode):
 
 
 # ---------------------------------------------------------------- UI
-tab_screener, tab_chart = st.tabs(["🔍 Screener", "📈 Chart"])
+def tick(p):
+    """Fraksi harga BEI."""
+    if p < 200:
+        return 1
+    if p < 500:
+        return 2
+    if p < 2000:
+        return 5
+    if p < 5000:
+        return 10
+    return 25
+
+
+def bulatkan(p):
+    t = tick(p)
+    return int(math.floor(p / t + 0.5) * t)
+
+
+def rp(x):
+    s = "-" if x < 0 else ""
+    return s + "Rp" + f"{abs(x):,.0f}".replace(",", ".")
+
+
+@st.cache_data(ttl=900)
+def regime_ihsg():
+    try:
+        d = yf.download(
+            "^JKSE", period="1y", interval="1d", auto_adjust=True, progress=False
+        )
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        d = d.dropna()
+        if len(d) < 200:
+            return None
+        d = hitung_indikator(d)
+        l = d.iloc[-1]
+        c, s50, s200 = l["Close"], l["SMA50"], l["SMA200"]
+        if c > s50 > s200:
+            label, mult = "Bullish (harga > SMA50 > SMA200)", 1.0
+        elif c < s50 < s200:
+            label, mult = "Bearish (harga < SMA50 < SMA200)", 0.5
+        else:
+            label, mult = "Sideways / transisi", 0.75
+        med = d["ATR%"].tail(120).median()
+        if l["ATR%"] > 1.5 * med:
+            label += ", volatilitas tinggi"
+            mult *= 0.75
+        return {"label": label, "mult": mult}
+    except Exception:
+        return None
+
+
+tab_screener, tab_plan, tab_chart = st.tabs(
+    ["🔍 Screener", "🧮 Trading Plan", "📈 Chart"]
+)
 
 with tab_screener:
     with st.expander("⚙️ Daftar saham yang dipindai"):
@@ -307,6 +362,135 @@ with tab_screener:
             with st.expander("Saham yang datanya gagal diambil"):
                 st.write(", ".join(st.session_state["gagal"]))
 
+with tab_plan:
+    st.subheader("Trading plan & ukuran posisi")
+    kode_p = st.text_input("Kode saham (tanpa .JK)", "BBCA", key="kode_plan").upper().strip()
+    gaya = st.selectbox("Gaya trading", ["Swing (stop 2x ATR)", "Harian (stop 1.5x ATR)"])
+    k_atr = 2.0 if gaya.startswith("Swing") else 1.5
+
+    c1, c2 = st.columns(2)
+    modal = c1.number_input("Modal (Rp)", min_value=100000, value=10000000, step=1000000)
+    risiko_pct = c2.number_input(
+        "Risiko per trade (% modal)", min_value=0.1, max_value=5.0, value=1.0, step=0.1
+    )
+    c3, c4 = st.columns(2)
+    maks_alok = c3.number_input(
+        "Maks. alokasi per saham (% modal)", min_value=5, max_value=100, value=25, step=5
+    )
+    pakai_regime = c4.checkbox("Sesuaikan risiko dengan kondisi IHSG", value=True)
+    with st.expander("Biaya transaksi (sesuaikan dengan brokermu)"):
+        fee_beli = st.number_input("Fee beli (%)", min_value=0.0, max_value=1.0, value=0.15, step=0.01)
+        fee_jual = st.number_input("Fee jual (%)", min_value=0.0, max_value=1.0, value=0.25, step=0.01)
+
+    if kode_p:
+        dp = load_satu(kode_p, "1y")
+        if dp.empty or len(dp) < 60:
+            st.error("Data tidak cukup untuk saham ini. Cek kode saham atau coba lagi nanti.")
+        else:
+            dp = hitung_indikator(dp)
+            last = dp.iloc[-1]
+            atr = float(last["ATR14"])
+            harga = float(last["Close"])
+
+            mult = 1.0
+            reg = regime_ihsg()
+            if reg:
+                st.write(f"**Kondisi IHSG:** {reg['label']}")
+                if pakai_regime:
+                    mult = reg["mult"]
+                    st.caption(f"Risiko per trade disesuaikan ×{mult:.2f} dari pengaturanmu.")
+            else:
+                st.caption("Kondisi IHSG tidak tersedia, risiko memakai pengaturan penuh.")
+            risiko_efektif = risiko_pct * mult
+
+            entry_def = bulatkan(harga)
+            entry = st.number_input(
+                "Harga entry (Rp)",
+                min_value=1,
+                value=int(entry_def),
+                step=int(tick(entry_def)),
+                key=f"entry_{kode_p}",
+            )
+            stop = bulatkan(entry - k_atr * atr)
+            if stop <= 0 or stop >= entry:
+                st.error("Stop loss tidak valid untuk harga ini. Coba ubah harga entry.")
+            else:
+                rps = entry - stop
+                tp1 = bulatkan(entry + 2 * rps)
+                tp2 = bulatkan(entry + 3 * rps)
+
+                levels = pd.DataFrame(
+                    [
+                        {"Level": "Entry", "Harga": entry, "Jarak": "-", "R": "0"},
+                        {"Level": "Stop loss", "Harga": stop, "Jarak": f"{(stop / entry - 1) * 100:.1f}%", "R": "-1R"},
+                        {"Level": "TP1", "Harga": tp1, "Jarak": f"{(tp1 / entry - 1) * 100:+.1f}%", "R": f"+{(tp1 - entry) / rps:.1f}R"},
+                        {"Level": "TP2", "Harga": tp2, "Jarak": f"{(tp2 / entry - 1) * 100:+.1f}%", "R": f"+{(tp2 - entry) / rps:.1f}R"},
+                    ]
+                )
+                st.dataframe(levels, hide_index=True, use_container_width=True)
+                st.caption(f"ATR14 = {atr:,.1f} ({atr / harga * 100:.1f}% dari harga). Stop = entry - {k_atr}x ATR.")
+
+                # --- ukuran posisi
+                risiko_rp = modal * risiko_efektif / 100
+                lot_risiko = int(risiko_rp // (rps * 100))
+                lot_cap = int((modal * maks_alok / 100) // (entry * 100))
+                lot = min(lot_risiko, lot_cap)
+
+                if lot < 1:
+                    st.warning(
+                        "Dengan aturan risiko dan alokasi ini, 1 lot pun sudah melebihi batas. "
+                        "Naikkan modal/persen risiko, atau cari saham dengan stop yang lebih sempit."
+                    )
+                else:
+                    saham = lot * 100
+                    nilai_beli = saham * entry
+                    fee_b = nilai_beli * fee_beli / 100
+
+                    def net_pl(harga_keluar):
+                        nilai_jual = saham * harga_keluar
+                        return nilai_jual - nilai_beli - fee_b - nilai_jual * fee_jual / 100
+
+                    rugi_stop = net_pl(stop)
+                    u1, u2 = net_pl(tp1), net_pl(tp2)
+
+                    m1, m2 = st.columns(2)
+                    m1.metric("Jumlah beli", f"{lot} lot")
+                    m2.metric("Nilai beli", rp(nilai_beli), f"{nilai_beli / modal * 100:.1f}% modal", delta_color="off")
+                    m3, m4 = st.columns(2)
+                    m3.metric("Rugi jika kena stop", rp(rugi_stop), f"{abs(rugi_stop) / modal * 100:.2f}% modal", delta_color="off")
+                    m4.metric("Laba bersih TP1 / TP2", f"{rp(u1)}", f"TP2: {rp(u2)}", delta_color="off")
+                    st.caption(
+                        f"Batas lot dari risiko: {lot_risiko}, dari alokasi maks: {lot_cap}. "
+                        f"Rugi dan laba sudah memperhitungkan fee beli {fee_beli}% dan jual {fee_jual}%."
+                    )
+
+                    # --- peringatan
+                    if lot == lot_cap and lot_cap < lot_risiko:
+                        st.info("Ukuran posisi dibatasi oleh alokasi maksimal per saham, bukan oleh risiko.")
+                    hi60 = float(dp["High"].tail(60).max())
+                    if tp1 > hi60:
+                        ruang = max((hi60 - entry) / rps, 0)
+                        st.warning(
+                            f"TP1 berada di atas high 60 hari ({rp(hi60)}), yang bisa jadi resistance. "
+                            f"Ruang naik sampai situ sekitar {ruang:.1f}R, jadi R:R realistis lebih kecil dari 2."
+                        )
+                    if rps / entry > 0.08:
+                        st.warning("Stop lebih dari 8% dari entry. Posisi jadi kecil dan setup kurang efisien.")
+                    low10 = float(dp["Low"].tail(10).min())
+                    if stop > low10:
+                        st.caption(
+                            f"Catatan: stop ada di atas low 10 hari terakhir ({rp(low10)}). "
+                            "Stop di bawah level itu lebih 'aman' dari noise, tapi posisinya jadi lebih kecil."
+                        )
+                    nilai_harian = harga * float(last["VolAvg20"])
+                    if nilai_harian > 0 and nilai_beli > 0.02 * nilai_harian:
+                        st.warning("Nilai belimu lebih dari 2% transaksi harian saham ini. Risiko sulit keluar di harga yang diinginkan.")
+
+    st.caption(
+        "Ini alat bantu hitung, bukan saran keuangan. Aturan ARA/ARB belum dihitung. "
+        "Ukuran posisi memakai risiko tetap; versi berbasis probabilitas menunggu hasil backtest (tahap 4)."
+    )
+
 with tab_chart:
     kode = st.text_input("Kode saham (tanpa .JK)", "BBCA").upper().strip()
     periode = st.selectbox("Periode data", ["6mo", "1y", "2y", "5y"], index=2)
@@ -359,16 +543,4 @@ with tab_chart:
             fig.update_layout(
                 height=550,
                 xaxis_rangeslider_visible=False,
-                margin=dict(l=0, r=0, t=10, b=0),
-                legend=dict(orientation="h"),
-            )
-            st.plotly_chart(fig, use_container_width=True)
-
-            st.subheader("10 hari terakhir")
-            kolom = ["Close", "Volume", "RSI14", "ATR%"]
-            st.dataframe(df[kolom].tail(10).round(2).sort_index(ascending=False))
-
-st.caption(
-    "Data Yahoo Finance, tertunda sekitar 15 menit. "
-    "Alat bantu analisa, bukan saran keuangan."
-)
+                margin=dict(l=0, r=0, t=10, 
