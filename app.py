@@ -1,5 +1,7 @@
 import glob
 import math
+
+import numpy as np
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -277,6 +279,236 @@ def regime_ihsg():
         return None
 
 
+def lantai(p):
+    t = tick(p)
+    return int(math.floor(p / t) * t)
+
+
+# ------------------------------------------------ ZONA ENTRY (CONFLUENCE)
+def cari_pivot(df, n=5):
+    h, l = df["High"].to_numpy(), df["Low"].to_numpy()
+    ph, pl = [], []
+    for i in range(n, len(df) - n):
+        if h[i] >= h[i - n : i + n + 1].max():
+            ph.append((i, float(h[i])))
+        if l[i] <= l[i - n : i + n + 1].min():
+            pl.append((i, float(l[i])))
+    return ph, pl
+
+
+def klaster_harga(titik, tol):
+    titik = sorted(titik, key=lambda x: x[1])
+    grup, cur = [], []
+    for t in titik:
+        if cur and t[1] - np.mean([c[1] for c in cur]) > tol:
+            grup.append(cur)
+            cur = []
+        cur.append(t)
+    if cur:
+        grup.append(cur)
+    return [
+        {
+            "harga": float(np.mean([c[1] for c in g])),
+            "sentuh": len(g),
+            "terakhir": max(c[0] for c in g),
+        }
+        for g in grup
+    ]
+
+
+def kumpulkan_kandidat(df, atr):
+    """Kumpulkan level/zona dari tiap metode. Setiap kandidat: low, high, tipe, bobot."""
+    n = len(df)
+    o = df["Open"].to_numpy()
+    h = df["High"].to_numpy()
+    l = df["Low"].to_numpy()
+    c = df["Close"].to_numpy()
+    v = df["Volume"].to_numpy()
+    harga = float(c[-1])
+    tol = 0.5 * atr
+    kand, catatan = [], {}
+
+    def titik(p, tipe, bobot, lebar=0.25):
+        kand.append(
+            {"low": p - lebar * atr, "high": p + lebar * atr, "tipe": tipe, "bobot": bobot}
+        )
+
+    ph, pl = cari_pivot(df)
+
+    # 1) Support/Resistance horizontal
+    for k in klaster_harga(ph + pl, tol):
+        if k["sentuh"] >= 2 and k["harga"] < harga:
+            titik(k["harga"], "S/R", 1.5 if k["sentuh"] >= 3 else 1.0)
+
+    # 2) RBS: resistance lama yang sudah ditembus (close) lalu jadi support
+    for k in klaster_harga(ph, tol):
+        lv = k["harga"]
+        if lv < harga and k["terakhir"] < n - 1:
+            setelah = c[k["terakhir"] + 1 :]
+            if len(setelah) and setelah.max() > lv + 0.3 * atr:
+                titik(lv, "RBS", 1.5)
+
+    # 3) Fibonacci retracement dari impuls naik terakhir
+    awal = max(0, n - 90)
+    ih = awal + int(np.argmax(h[awal:]))
+    if ih - awal >= 5:
+        il = max(0, ih - 90) + int(np.argmin(l[max(0, ih - 90) : ih]))
+        sh, sl = float(h[ih]), float(l[il])
+        if sh - sl >= 3 * atr and harga > sl:
+            catatan["fib"] = f"Swing low {sl:,.0f} → swing high {sh:,.0f}"
+            for r, b in ((0.382, 0.75), (0.5, 1.5), (0.618, 1.5), (0.786, 0.75)):
+                p = sh - r * (sh - sl)
+                if p < harga:
+                    nm = f"Fib {r * 100:.1f}%".replace(".0%", "%")
+                    titik(p, "Fib", b, 0.2)
+                    kand[-1]["ket"] = nm
+
+    # 4) Order block bullish (candle turun terakhir sebelum dorongan naik kuat)
+    ob = []
+    for i in range(max(0, n - 120), n - 4):
+        if c[i] < o[i] and c[i + 1 : i + 4].max() - h[i] >= 1.2 * atr:
+            zl, zh = float(l[i]), float(h[i])
+            if zh - zl > 2 * atr:
+                zl, zh = float(min(o[i], c[i])), float(max(o[i], c[i]))
+            if c[i + 1 :].min() >= zl and zl < harga:
+                ob.append((zl, zh))
+    for zl, zh in ob[-3:]:
+        kand.append({"low": zl, "high": zh, "tipe": "Order block", "bobot": 1.5})
+
+    # 5) Fair value gap bullish yang belum terisi penuh
+    fvg = []
+    for i in range(max(0, n - 120), n - 2):
+        if l[i + 2] - h[i] >= 0.3 * atr:
+            zl, zh = float(h[i]), float(l[i + 2])
+            sisa = float(l[i + 3 :].min()) if i + 3 < n else np.inf
+            if sisa > zl and zl < harga:
+                fvg.append((zl, min(zh, sisa)))
+    for zl, zh in fvg[-3:]:
+        kand.append({"low": zl, "high": zh, "tipe": "FVG", "bobot": 1.0})
+
+    # 6) Moving average
+    for nm, b in (("SMA20", 0.5), ("SMA50", 1.0), ("SMA200", 1.0)):
+        s = df[nm].iloc[-1]
+        if not pd.isna(s) and s < harga:
+            titik(float(s), nm, b, 0.2)
+
+    # 7) Area volume besar (volume profile sederhana, 120 hari)
+    w = slice(max(0, n - 120), n)
+    tp = (h[w] + l[w] + c[w]) / 3
+    if len(tp) > 30 and tp.max() > tp.min():
+        hist, edge = np.histogram(tp, bins=24, weights=v[w])
+        for j in range(len(hist)):
+            if hist[j] >= 1.5 * hist.mean() and edge[j] < harga:
+                kand.append(
+                    {"low": float(edge[j]), "high": float(edge[j + 1]),
+                     "tipe": "Area volume", "bobot": 1.0}
+                )
+
+    # target: resistance di atas harga (cluster pivot high + high periode)
+    res = [k["harga"] for k in klaster_harga(ph, tol) if k["harga"] > harga * 1.005]
+    res.append(float(h.max()))
+    res = sorted(r for r in set(res) if r > harga * 1.005)
+    merged = []
+    for r in res:
+        if merged and r - merged[-1] <= tol:
+            continue
+        merged.append(r)
+    return kand, merged, catatan, harga
+
+
+def analisa_zona(df, lookback=250, maks_jarak=15.0):
+    df = df.tail(lookback).reset_index(drop=True)
+    atr = float(df["ATR14"].iloc[-1])
+    kand, resistance, catatan, harga = kumpulkan_kandidat(df, atr)
+
+    for k in kand:
+        k["high"] = min(k["high"], harga)
+    kand = [k for k in kand if k["low"] < k["high"]]
+    kand.sort(key=lambda x: x["low"])
+
+    zonas, cur = [], None
+    for k in kand:
+        if (
+            cur
+            and k["low"] <= cur["high"] + 0.3 * atr
+            and max(cur["high"], k["high"]) - min(cur["low"], k["low"]) <= 1.5 * atr
+        ):
+            cur["low"] = min(cur["low"], k["low"])
+            cur["high"] = max(cur["high"], k["high"])
+            cur["items"].append(k)
+        else:
+            if cur:
+                zonas.append(cur)
+            cur = {"low": k["low"], "high": k["high"], "items": [k]}
+    if cur:
+        zonas.append(cur)
+
+    hasil = []
+    for z in zonas:
+        per_tipe = {}
+        for it in z["items"]:
+            nama = it.get("ket", it["tipe"])
+            key = it["tipe"]
+            if key not in per_tipe or it["bobot"] > per_tipe[key][0]:
+                per_tipe[key] = (it["bobot"], nama)
+        skor = sum(b for b, _ in per_tipe.values())
+        metode = ", ".join(nm for _, nm in sorted(per_tipe.values(), key=lambda x: -x[0]))
+        jarak = max((harga / z["high"] - 1) * 100, 0) if z["high"] > 0 else 99
+        if len(per_tipe) >= 2 and jarak <= maks_jarak:
+            kualitas = "Kuat" if skor >= 3.5 else ("Sedang" if skor >= 2.5 else "Lemah")
+            hasil.append(
+                {
+                    "low": z["low"],
+                    "high": z["high"],
+                    "skor": skor,
+                    "n_metode": len(per_tipe),
+                    "metode": metode,
+                    "jarak": jarak,
+                    "kualitas": kualitas,
+                }
+            )
+    hasil = sorted(hasil, key=lambda x: (-x["skor"], x["jarak"]))[:5]
+    hasil = sorted(hasil, key=lambda x: -x["high"])
+    return {"zona": hasil, "resistance": resistance, "fib": catatan.get("fib"), "atr": atr, "harga": harga}
+
+
+def rencana_dari_zona(z, resistance, atr, entry=None):
+    """Entry di tengah zona, stop di bawah zona, target di resistance berikutnya."""
+    if entry is None:
+        entry = bulatkan((z["low"] + z["high"]) / 2)
+    stop = lantai(z["low"] - 0.5 * atr)
+    if stop >= entry:
+        stop = lantai(entry - 0.5 * atr)
+    rps = max(entry - stop, 1)
+    atas = [r for r in resistance if r > entry]
+    catatan, layak = "", True
+    cand = [(bulatkan(r - 0.1 * atr), r) for r in atas]
+    cand = [(t, r) for t, r in cand if t > entry]
+    bagus = [t for t, r in cand if (t - entry) / rps >= 2]
+    if bagus:
+        tp1 = bagus[0]
+        lebih = [t for t in bagus if t > tp1]
+        tp2 = lebih[0] if lebih else max(bulatkan(entry + 3 * rps), tp1)
+        catatan = "Target di dekat resistance berikutnya."
+    elif cand:
+        tp1 = tp2 = cand[-1][0]
+        layak = False
+        catatan = "Resistance terjauh pun memberi R:R di bawah 2."
+    else:
+        tp1 = bulatkan(entry + 2 * rps)
+        tp2 = bulatkan(entry + 3 * rps)
+        catatan = "Tidak ada resistance di atas (dekat high periode), target proyeksi 2R/3R."
+    return {
+        "entry": entry,
+        "stop": stop,
+        "tp1": tp1,
+        "tp2": tp2,
+        "rr1": (tp1 - entry) / rps,
+        "layak": layak and (tp1 - entry) / rps >= 2,
+        "catatan": catatan,
+    }
+
+
 tab_screener, tab_plan, tab_chart = st.tabs(
     ["🔍 Screener", "🧮 Trading Plan", "📈 Chart"]
 )
@@ -403,21 +635,101 @@ with tab_plan:
                 st.caption("Kondisi IHSG tidak tersedia, risiko memakai pengaturan penuh.")
             risiko_efektif = risiko_pct * mult
 
-            entry_def = bulatkan(harga)
-            entry = st.number_input(
-                "Harga entry (Rp)",
-                min_value=1,
-                value=int(entry_def),
-                step=int(tick(entry_def)),
-                key=f"entry_{kode_p}",
+            mode = st.radio(
+                "Metode entry",
+                ["Zona confluence", "Harga sekarang + ATR"],
+                horizontal=True,
             )
-            stop = bulatkan(entry - k_atr * atr)
-            if stop <= 0 or stop >= entry:
+            entry = stop = tp1 = tp2 = None
+            ket_stop = f"Stop = entry - {k_atr}x ATR."
+
+            if mode == "Zona confluence":
+                az = analisa_zona(dp)
+                zonas = az["zona"]
+                if not zonas:
+                    st.info(
+                        "Tidak ada zona confluence (minimal 2 metode) dalam 15% di bawah harga. "
+                        "Tunggu pullback, cek saham lain, atau coba mode 'Harga sekarang + ATR'."
+                    )
+                else:
+                    st.write("**Zona entry di bawah harga sekarang**")
+                    tabel_z = pd.DataFrame(
+                        [
+                            {
+                                "Zona": f"{bulatkan(z['low']):,}-{bulatkan(z['high']):,}".replace(",", "."),
+                                "Skor": round(z["skor"], 1),
+                                "Kualitas": z["kualitas"],
+                                "Jarak": f"{z['jarak']:.1f}%",
+                                "Metode": z["metode"],
+                            }
+                            for z in zonas
+                        ]
+                    )
+                    st.dataframe(tabel_z, hide_index=True, use_container_width=True)
+                    if az["fib"]:
+                        st.caption("Fibonacci dihitung dari: " + az["fib"])
+                    pilih = st.selectbox(
+                        "Pilih zona untuk dibuat plan",
+                        list(range(len(zonas))),
+                        format_func=lambda i: (
+                            f"{bulatkan(zonas[i]['low'])}-{bulatkan(zonas[i]['high'])} "
+                            f"(skor {zonas[i]['skor']:.1f}, {zonas[i]['kualitas']})"
+                        ),
+                    )
+                    z = zonas[pilih]
+                    rc0 = rencana_dari_zona(z, az["resistance"], atr)
+                    entry = st.number_input(
+                        "Harga entry (Rp), default tengah zona",
+                        min_value=1,
+                        value=int(rc0["entry"]),
+                        step=int(tick(rc0["entry"])),
+                        key=f"entry_z_{kode_p}_{pilih}",
+                    )
+                    rc = rencana_dari_zona(z, az["resistance"], atr, entry=entry)
+                    stop, tp1, tp2 = rc["stop"], rc["tp1"], rc["tp2"]
+                    ket_stop = (
+                        "Stop = 0.5x ATR di bawah zona. " + rc["catatan"]
+                    )
+                    if rc["layak"] and z["n_metode"] >= 2:
+                        st.success(
+                            f"Setup memenuhi syarat: {z['n_metode']} metode bertemu, R:R ke TP1 = {rc['rr1']:.1f}."
+                        )
+                    else:
+                        st.warning(
+                            f"R:R ke TP1 hanya {rc['rr1']:.1f} (standar minimal 2). "
+                            "Pertimbangkan menunggu entry lebih rendah atau lewati saham ini."
+                        )
+                    if not pd.isna(last["SMA200"]) and harga < float(last["SMA200"]):
+                        st.warning("Harga di bawah SMA200, setup ini melawan tren utama.")
+                    if az["resistance"]:
+                        dekat = [r for r in az["resistance"] if r > entry][:3]
+                        if dekat and stop < entry:
+                            st.caption(
+                                "Resistance di atas: "
+                                + ", ".join(
+                                    f"{rp(r)} ({(r - entry) / (entry - stop):.1f}R)" for r in dekat
+                                )
+                            )
+            else:
+                entry_def = bulatkan(harga)
+                entry = st.number_input(
+                    "Harga entry (Rp)",
+                    min_value=1,
+                    value=int(entry_def),
+                    step=int(tick(entry_def)),
+                    key=f"entry_{kode_p}",
+                )
+                stop = bulatkan(entry - k_atr * atr)
+
+            if entry is None:
+                pass
+            elif stop <= 0 or stop >= entry:
                 st.error("Stop loss tidak valid untuk harga ini. Coba ubah harga entry.")
             else:
                 rps = entry - stop
-                tp1 = bulatkan(entry + 2 * rps)
-                tp2 = bulatkan(entry + 3 * rps)
+                if tp1 is None:
+                    tp1 = bulatkan(entry + 2 * rps)
+                    tp2 = bulatkan(entry + 3 * rps)
 
                 levels = pd.DataFrame(
                     [
@@ -428,7 +740,7 @@ with tab_plan:
                     ]
                 )
                 st.dataframe(levels, hide_index=True, use_container_width=True)
-                st.caption(f"ATR14 = {atr:,.1f} ({atr / harga * 100:.1f}% dari harga). Stop = entry - {k_atr}x ATR.")
+                st.caption(f"ATR14 = {atr:,.1f} ({atr / harga * 100:.1f}% dari harga). {ket_stop}")
 
                 # --- ukuran posisi
                 risiko_rp = modal * risiko_efektif / 100
