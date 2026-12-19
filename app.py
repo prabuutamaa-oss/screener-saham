@@ -543,4 +543,16 @@ with tab_chart:
             fig.update_layout(
                 height=550,
                 xaxis_rangeslider_visible=False,
-                margin=dict(l=0, r=0, t=10, 
+                margin=dict(l=0, r=0, t=10, b=0),
+                legend=dict(orientation="h"),
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+            st.subheader("10 hari terakhir")
+            kolom = ["Close", "Volume", "RSI14", "ATR%"]
+            st.dataframe(df[kolom].tail(10).round(2).sort_index(ascending=False))
+
+st.caption(
+    "Data Yahoo Finance, tertunda sekitar 15 menit. "
+    "Alat bantu analisa, bukan saran keuangan."
+)
